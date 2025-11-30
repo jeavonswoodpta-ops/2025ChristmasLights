@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Christmas Lights — Route Planner (no signup)</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-sA+q0pXkP0s+gq1m7WvJb3wzQ5Yf5x2Q2Vf2v9Z6t3s=" crossorigin=""/>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial; margin:0; display:flex; flex-direction:column; height:100vh}
+    header{padding:12px 16px; background:#0b5; color:#013;}
+    .container{display:flex; gap:12px; padding:12px; flex:1; min-height:0}
+    .panel{width:360px; max-width:40%; display:flex; flex-direction:column; gap:8px}
+    textarea{width:100%; height:240px; resize:vertical; padding:8px; font-size:13px}
+    input[type=text]{width:100%; padding:8px}
+    button{padding:8px 12px; cursor:pointer}
+    #map{flex:1; border-left:1px solid #ddd; min-width:0}
+    .small{font-size:12px; color:#444}
+    .controls{display:flex; gap:8px}
+    .route-list{overflow:auto; max-height:220px; border:1px solid #ddd; padding:8px}
+    footer{padding:8px 12px; font-size:12px; color:#666}
+    .marker-label{background:rgba(255,255,255,0.9); padding:2px 6px; border-radius:4px; font-weight:bold}
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Christmas Lights — Route Planner</strong>
+    <div class="small">Public, no signup. Paste addresses or lat,lng per line (one per line). Click "Optimize route" after entering a starting point.</div>
+  </header>
+
+  <div class="container">
+    <div class="panel">
+      <label><strong>Houses list</strong></label>
+      <textarea id="locations" placeholder="Paste addresses or one "lat,lng" per line. Example:\n221B Baker St, London\n51.5010,-0.1416\n10 Downing St, London"></textarea>
+      <div class="small">Tip: if you already have Google Maps 'share' exported coordinates, paste them here as lat,lng lines.</div>
+
+      <label><strong>Starting point</strong></label>
+      <input id="start" type="text" placeholder="Enter starting address or lat,lng (required)">
+
+      <div class="controls">
+        <button id="loadBtn">Geocode & Load</button>
+        <button id="optimizeBtn">Optimize route</button>
+        <button id="downloadGpxBtn">Download GPX</button>
+      </div>
+
+      <div class="small">Options</div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <label class="small"><input type="checkbox" id="roundTrip"> Round trip (return to start)</label>
+        <label class="small" title="Use durations from OSRM table (fast)"><input type="checkbox" id="useDurations" checked> Optimize by time</label>
+      </div>
+
+      <label><strong>Route stops (optimized order)</strong></label>
+      <div class="route-list" id="routeList">(no route yet)</div>
+
+      <div class="small">Buttons: <strong>Geocode & Load</strong> — geocodes input lines; <strong>Optimize route</strong> — calls OSRM table + TSP solver; <strong>Download GPX</strong> — export route.</div>
+
+    </div>
+
+    <div id="map"></div>
+  </div>
+
+  <footer>Uses OpenStreetMap tiles and OSRM public API. For large lists (>90 points) performance may vary.</footer>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-o9N1j8gYh6vO2GQGkQk2+qjYxgkR2Qh2YfKkGSkWmYg=" crossorigin=""></script>
+  <script>
+    // --- CONFIG ---
+    const OSRM_TABLE = 'https://router.project-osrm.org/table/v1/driving/';
+    const OSRM_ROUTE = 'https://router.project-osrm.org/route/v1/driving/';
+    const NOMINATIM = 'https://nominatim.openstreetmap.org/search?format=json&limit=1&q=';
+
+    // --- UI elements ---
+    const locationsBox = document.getElementById('locations');
+    const startBox = document.getElementById('start');
+    const loadBtn = document.getElementById('loadBtn');
+    const optimizeBtn = document.getElementById('optimizeBtn');
+    const downloadGpxBtn = document.getElementById('downloadGpxBtn');
+    const routeListDiv = document.getElementById('routeList');
+    const roundTripChk = document.getElementById('roundTrip');
+
+    // --- Leaflet map ---
+    const map = L.map('map').setView([51.5074, -0.1278], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
+      maxZoom: 19, attribution: '© OpenStreetMap contributors'
+    }).addTo(map);
+
+    let loadedPoints = []; // {label, input, lat, lon}
+    let startPoint = null; // {label, lat, lon}
+    let routeLayer = null;
+    let markers = [];
+
+    function showMessage(msg){ routeListDiv.innerHTML = '<div style="padding:8px">'+msg+'</div>'; }
+
+    // parse input lines
+    function parseInputLines(){
+      const lines = locationsBox.value.split('\n').map(l=>l.trim()).filter(Boolean);
+      return lines;
+    }
+
+    async function geocodeIfNeeded(line){
+      // if lat,lng numeric
+      const latlng = line.match(/^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/);
+      if(latlng){
+        const parts = line.split(',').map(s=>s.trim());
+        return { input: line, lat: parseFloat(parts[0]), lon: parseFloat(parts[1]) };
+      }
+      // otherwise use Nominatim
+      const url = NOMINATIM + encodeURIComponent(line);
+      try{
+        const res = await fetch(url, {headers:{'Accept-Language':'en'}});
+        const js = await res.json();
+        if(js && js.length>0){
+          return { input: line, lat: parseFloat(js[0].lat), lon: parseFloat(js[0].lon) };
+        } else {
+          return null;
+        }
+      }catch(e){ console.error('geocode error',e); return null; }
+    }
+
+    async function geocodeAll(lines, progressCallback){
+      const results = [];
+      for(let i=0;i<lines.length;i++){
+        progressCallback && progressCallback(i+1, lines.length);
+        const res = await geocodeIfNeeded(lines[i]);
+        if(!res) throw new Error('Failed to geocode: "'+lines[i]+'"');
+        results.push(res);
+        // polite pause to avoid hammering Nominatim if many addresses
+        await new Promise(r => setTimeout(r, 250));
+      }
+      return results;
+    }
+
+    function clearMap(){ if(routeLayer) {map.removeLayer(routeLayer); routeLayer=null;} markers.forEach(m=>map.removeLayer(m)); markers=[]; }
+
+    function showPointsOnMap(points, startIdx=-1){
+      clearMap();
+      const group = [];
+      points.forEach((p,i)=>{
+        const marker = L.marker([p.lat,p.lon]).addTo(map);
+        marker.bindTooltip(String(i+1), {permanent:true, direction:'right', className:'marker-label'});
+        marker.bindPopup((p.input||p.label||('Stop '+(i+1))) );
+        markers.push(marker);
+        group.push([p.lat,p.lon]);
+      });
+      if(group.length) map.fitBounds(group, {padding:[40,40]});
+    }
+
+    // --- TSP solver (Nearest Neighbor + 2-opt) ---
+    function nearestNeighbor(distMatrix, start){
+      const n = distMatrix.length; const visited = new Array(n).fill(false);
+      const order = [start]; visited[start]=true;
+      for(let step=1; step<n; step++){
+        const last = order[order.length-1];
+        let next = -1; let best = Infinity;
+        for(let j=0;j<n;j++) if(!visited[j]){
+          const d = distMatrix[last][j]; if(d<best){best=d; next=j;}
+        }
+        if(next===-1) break; visited[next]=true; order.push(next);
+      }
+      return order;
+    }
+
+    function twoOpt(order, distMatrix){
+      const n = order.length; let improved = true;
+      const D = distMatrix;
+      while(improved){ improved=false;
+        for(let i=1;i<n-2;i++){
+          for(let k=i+1;k<n-1;k++){
+            const a = order[i-1], b = order[i], c = order[k], d = order[k+1];
+            const delta = (D[a][c] + D[b][d]) - (D[a][b] + D[c][d]);
+            if(delta < -1e-6){ // improvement
+              const newSeg = order.slice(i,k+1).reverse();
+              order.splice(i, k-i+1, ...newSeg);
+              improved = true;
+            }
+          }
+        }
+      }
+      return order;
+    }
+
+    // --- OSRM table (get travel times) ---
+    async function getDistanceMatrix(points){
+      // points: array of {lat, lon}
+      const coords = points.map(p=>`${p.lon},${p.lat}`).join(';');
+      const url = OSRM_TABLE + coords + '?annotations=duration';
+      const res = await fetch(url);
+      if(!res.ok) throw new Error('OSRM table error: '+res.status);
+      const js = await res.json();
+      if(js.code !== 'Ok') throw new Error('OSRM table response not OK: '+js.code);
+      // js.durations is matrix in seconds (null for unreachable)
+      return js.durations;
+    }
+
+    // --- ask OSRM for route geometry for ordered coords ---
+    async function getRouteGeoJSON(orderedPoints){
+      const coords = orderedPoints.map(p=>`${p.lon},${p.lat}`).join(';');
+      const url = OSRM_ROUTE + coords + '?overview=full&geometries=geojson&annotations=duration';
+      const res = await fetch(url);
+      if(!res.ok) throw new Error('OSRM route error '+res.status);
+      const js = await res.json();
+      if(js.code !== 'Ok') throw new Error('OSRM route response not OK: '+js.code);
+      return js.routes[0].geometry;
+    }
+
+    // --- Build GPX ---
+    function buildGPX(orderedPoints, name='route'){
+      const trkpts = orderedPoints.map(p=>`    <trkpt lat="${p.lat}" lon="${p.lon}"><name>${escapeXml(p.input||'')}</name></trkpt>`).join('\n');
+      const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Christmas Lights Planner">\n  <metadata><name>${escapeXml(name)}</name></metadata>\n  <trk>\n  <name>${escapeXml(name)}</name>\n  <trkseg>\n${trkpts}\n  </trkseg>\n  </trk>\n</gpx>`;
+      return gpx;
+    }
+    function escapeXml(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+    // --- EVENT HANDLERS ---
+    loadBtn.addEventListener('click', async ()=>{
+      showMessage('Geocoding...');
+      try{
+        const lines = parseInputLines();
+        if(lines.length===0) throw new Error('No house lines provided');
+        const geocoded = await geocodeAll(lines, (i,tot)=> showMessage('Geocoding '+i+'/'+tot));
+        loadedPoints = geocoded.map(g=>({ input:g.input, lat:g.lat, lon:g.lon }));
+        showPointsOnMap(loadedPoints);
+        showMessage('Loaded '+loadedPoints.length+' points. Now enter starting point and click Optimize route.');
+      }catch(e){ showMessage('Error: '+e.message); console.error(e); }
+    });
+
+    optimizeBtn.addEventListener('click', async ()=>{
+      try{
+        const startVal = startBox.value.trim();
+        if(!startVal) { showMessage('Please enter a starting point'); return; }
+        // geocode start if needed
+        showMessage('Geocoding start...');
+        const s = await geocodeIfNeeded(startVal);
+        if(!s) { showMessage('Failed to geocode start'); return; }
+        startPoint = { input: s.input, lat: s.lat, lon: s.lon };
+        if(loadedPoints.length===0){ showMessage('No stops loaded: geocode your houses first'); return; }
+
+        // Build points array with start as first element
+        const allPoints = [startPoint, ...loadedPoints];
+        showMessage('Requesting travel time matrix from OSRM...');
+        const matrix = await getDistanceMatrix(allPoints);
+        // matrix is (N x N) seconds
+        // We'll build a solver that starts at index 0
+        const n = matrix.length;
+        // check for nulls and replace with large number
+        for(let i=0;i<n;i++) for(let j=0;j<n;j++) if(matrix[i][j]===null) matrix[i][j]=1e9;
+
+        let order = nearestNeighbor(matrix, 0); // indices in 0..n-1
+        // keep start (0) at front
+        if(order[0] !== 0){ const idx = order.indexOf(0); if(idx>-1){ order.splice(idx,1); order.unshift(0);} }
+        order = twoOpt(order, matrix);
+
+        // Convert order of indices to points (we want to include start as first)
+        const orderedPoints = order.map(i=>allPoints[i]);
+
+        // If roundTrip checked, add start at end
+        if(roundTripChk.checked){ orderedPoints.push(startPoint); }
+
+        // Show on map with markers and route polyline
+        showPointsOnMap(orderedPoints);
+        showMessage('Fetching route geometry...');
+        const geom = await getRouteGeoJSON(orderedPoints);
+        routeLayer = L.geoJSON(geom, { style:{color:'#0077cc', weight:4, opacity:0.8} }).addTo(map);
+
+        // Fill route list
+        routeListDiv.innerHTML = orderedPoints.map((p,i)=>`<div><strong>${i+1}.</strong> ${p.input||p.label||('Stop '+(i+1))} (${p.lat.toFixed(5)}, ${p.lon.toFixed(5)})</div>`).join('');
+
+        // create google maps link (works well for up to ~10 waypoints)
+        const googleLink = buildGoogleMapsLink(orderedPoints);
+        const gmHtml = googleLink ? `<div style="margin-top:8px"><a href="${googleLink}" target="_blank">Open route in Google Maps</a></div>` : '';
+        routeListDiv.innerHTML += gmHtml;
+
+      }catch(e){ showMessage('Error: '+e.message); console.error(e); }
+    });
+
+    downloadGpxBtn.addEventListener('click', ()=>{
+      if(!markers || markers.length===0){ showMessage('No route to export'); return; }
+      // gather marker lat/lon in displayed order
+      const pts = markers.map((m,i)=>{
+        const latlng = m.getLatLng(); return {lat: latlng.lat, lon: latlng.lng, input: m.getPopup() && m.getPopup().getContent()};
+      });
+      const gpx = buildGPX(pts, 'christmas-lights-route');
+      const blob = new Blob([gpx], {type:'application/gpx+xml'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href=url; a.download='christmas-lights-route.gpx'; document.body.appendChild(a); a.click(); a.remove();
+      URL.revokeObjectURL(url);
+    });
+
+    function buildGoogleMapsLink(orderedPoints){
+      try{
+        if(orderedPoints.length ===0) return null;
+        // Google maps directions URL: /maps/dir/START/.../END
+        const parts = orderedPoints.map(p=>`${p.lat},${p.lon}`);
+        // If too many points, warn and don't build
+        if(parts.length>25) return null; // google has limits
+        return 'https://www.google.com/maps/dir/' + parts.map(encodeURIComponent).join('/');
+      }catch(e){ return null; }
+    }
+
+    // Pre-fill with example
+    locationsBox.value = `221B Baker St, London\nBuckingham Palace, London\n10 Downing St, London`;
+    startBox.value = 'King\'s Cross Station, London';
+  </script>
+</body>
+</html>
